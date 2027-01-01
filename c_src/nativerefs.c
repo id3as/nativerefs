@@ -14,7 +14,10 @@ typedef struct _waiter {
   struct _waiter *next;
 } waiter;
 
+// The value lives in an environment of the ref's own. An ErlNifEnv is not thread
+// safe, so env and term are only touched with the mutex held, reads included.
 typedef struct _ref {
+  ErlNifEnv *env;
   ERL_NIF_TERM term;
   ErlNifMutex* mutex;
   int locked;
@@ -24,6 +27,12 @@ typedef struct _ref {
 typedef struct _ref_lock {
   ref* ref;
 } ref_lock;
+
+// Replaces the ref's value, freeing the old one. Call with the mutex held.
+static void set_term(ref *r, ERL_NIF_TERM term) {
+  enif_clear_env(r->env);
+  r->term = enif_make_copy(r->env, term);
+}
 
 static void awake_waiter(ErlNifEnv *callingEnv, nif_globals *globals, ref *ref) {
   if (ref->waiters) {
@@ -39,7 +48,8 @@ static ERL_NIF_TERM ref_new(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {
   nif_globals *globals = (nif_globals *) enif_priv_data(env);
   ref *r = (ref *) enif_alloc_resource(globals->ref_resource_type, sizeof(ref));
-  r->term = enif_make_copy(globals->global_env, argv[0]);
+  r->env = enif_alloc_env();
+  r->term = enif_make_copy(r->env, argv[0]);
   r->mutex = enif_mutex_create("native_ref_lock");
   r->locked = 0;
   r->waiters = NULL;
@@ -48,7 +58,8 @@ static ERL_NIF_TERM ref_new(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
   return enif_make_tuple2(env, enif_make_atom(env, "ok"), resource);
 }
 
-// Just read - no locking, you get whatever you get
+// Just read: whatever value is there now, whether or not someone holds the lock flag.
+// The mutex is held for the copy, as a write frees the value it replaces.
 static ERL_NIF_TERM ref_read(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[])
 {
   if(argc != 1) {
@@ -61,7 +72,11 @@ static ERL_NIF_TERM ref_read(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[]
     return enif_make_tuple2(env, enif_make_atom(env, "error"), enif_make_atom(env, "badarg")); 
   }
 
-  return enif_make_tuple2(env, enif_make_atom(env, "ok"), enif_make_copy(env, r->term));
+  enif_mutex_lock(r->mutex);
+  ERL_NIF_TERM copy = enif_make_copy(env, r->term);
+  enif_mutex_unlock(r->mutex);
+
+  return enif_make_tuple2(env, enif_make_atom(env, "ok"), copy);
 }
 
 // Read within a mutex, and set the locked flag.  No one else can now read until the lock is cleared
@@ -182,7 +197,7 @@ static ERL_NIF_TERM ref_write_with_lock(ErlNifEnv* env, int argc, const ERL_NIF_
 
   enif_mutex_lock(l->ref->mutex);
 
-  l->ref->term = enif_make_copy(globals->global_env, argv[1]);
+  set_term(l->ref, argv[1]);
   l->ref->locked = 0;
   awake_waiter(env, globals, l->ref);
   enif_mutex_unlock(l->ref->mutex);
@@ -210,7 +225,7 @@ static ERL_NIF_TERM ref_write(ErlNifEnv* env, int argc, const ERL_NIF_TERM argv[
 
   enif_mutex_lock(r->mutex);
   // We don't need to set the locked flag here, since we're only holding the resource for the duration of this nif call
-  r->term = enif_make_copy(globals->global_env, argv[1]);
+  set_term(r, argv[1]);
   enif_mutex_unlock(r->mutex);
   
   return enif_make_atom(env, "ok");
@@ -236,7 +251,7 @@ static ERL_NIF_TERM ref_try_write(ErlNifEnv* env, int argc, const ERL_NIF_TERM a
       return enif_make_atom(env, "busy");
     }
 
-    r->term = enif_make_copy(globals->global_env, argv[1]);
+    set_term(r, argv[1]);
     enif_mutex_unlock(r->mutex);
     return enif_make_atom(env, "ok");
   } else {
@@ -248,6 +263,7 @@ static void ref_destroy(ErlNifEnv *env, void *obj)
 {
   ref *r = (ref *) obj;
   enif_mutex_destroy(r->mutex);
+  enif_free_env(r->env);
 }
 
 static void ref_lock_destroy(ErlNifEnv *env, void *obj)
